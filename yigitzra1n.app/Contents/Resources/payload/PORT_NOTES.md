@@ -892,3 +892,7 @@ Các điểm sau **phải xác thực ở lần chạy đầu** với 6s Plus th
 - Touch works (m65) and official activation completed through SetupAssistant (user report, this turn): "thế là port thành coo". iPhone 6s Plus (n66ap) now runs iOS 16.7.16 via the yigitzra1n turdus port with working touch + official activation.
 - Known limitations to remember: tethered boot required after every reboot/power loss (DFU + ./yigitzra1n.sh boot); Touch ID not expected to work (upstream parity); this is a heavily patched hybrid (donor iPad/iPhone7 components), so treat OS updates/restores as risky.
 - Root-cause chain for touch (closed): iBoot board fixups split the multi-touch compatible at boot despite all stored DTs being single-entry; fixed by matching "multi-touch,n66" in the AppleMultitouchN1SPI personality (m64, 03_build_kernel.py).
+
+## Device milestone 67: ios16 project frozen as memorial; ios18 project started
+
+- User confirmed the full iOS 16 workspace is saved on the Mac, so this repo (commit be7708c) is frozen as the completed iOS 16.7.16 memorial. New port effort runs in the sibling workspace `../yigitzra1n-n66ap-ios18`, based on upstream v5.4.10 (08a5623) and its `targets/d111_ios18` implementation (J171AP iOS 18.7.12 donor kernel/DT/cryptexes, SEP chipid patch, 18-kext graft bindings). Plan: `PORT_IOS18_NOTES.md` in that repo. This memorial repo should not be modified further except archival notes like this one.
