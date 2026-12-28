@@ -1,0 +1,959 @@
+(() => {
+  const TOKEN = window.__YIGITZ_TOKEN__ || "";
+  let activeTab = "main";
+  let runningCmd = "";
+  let wsStatus = null;
+  let devStatus = null;
+  let logLines = [];
+  let liveLine = null;
+  let activeRunId = 0;
+  let consoleFollow = true;
+  let consoleScrollRaf = 0;
+  let lastConsoleScrollTop = 0;
+  let lastAutoScrollAt = 0;
+  let chatItems = [];
+  let lastChatSig = "";
+  let msgPollTimer = null;
+  let crashLogs = [];
+  let crashFilter = "all";
+  let crashSearch = "";
+  let crashLoadedForConn = false;
+  let crashLoading = false;
+  let sentCrashPaths = new Set();
+  let manualDfuTimer = null;
+  let scriptWaitingDfu = false;
+  let scriptInDfuCountdown = false;
+
+  const api = async (path, opts = {}) => {
+    const headers = new Headers(opts.headers || {});
+    headers.set("X-Gui-Token", TOKEN);
+    if (opts.body && !headers.has("Content-Type")) {
+      headers.set("Content-Type", "application/json");
+    }
+    const res = await fetch(path, { ...opts, headers });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok, status: res.status, data };
+  };
+
+  const el = (tag, cls, txt) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (txt !== undefined && txt !== null) n.textContent = String(txt);
+    return n;
+  };
+
+  const dayFmt = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", year: "numeric" });
+  const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+  const shortDtFmt = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+
+  const copyTimers = new WeakMap();
+  let lastCopyMsg = "";
+  const legacyCopy = (text) => {
+    const prev = document.activeElement;
+    const ta = Object.assign(document.createElement("textarea"), { value: text });
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;inset-block-start:0;opacity:0";
+    document.body.append(ta);
+    ta.select();
+    try {
+      return document.execCommand("copy");
+    } finally {
+      ta.remove();
+      if (prev && typeof prev.focus === "function") prev.focus({ preventScroll: true });
+    }
+  };
+  const reportCopy = (button, ok) => {
+    const tip = button.nextElementSibling;
+    clearTimeout(copyTimers.get(button));
+    button.removeAttribute("data-copied");
+    button.removeAttribute("data-failed");
+    let msg = ok ? "Copied" : "Copy failed";
+    if (msg === lastCopyMsg) msg += "\u00A0";
+    lastCopyMsg = msg;
+    if (tip) tip.textContent = "";
+    void button.offsetWidth;
+    button.setAttribute(ok ? "data-copied" : "data-failed", "");
+    if (tip) requestAnimationFrame(() => { tip.textContent = msg; });
+    copyTimers.set(button, setTimeout(() => {
+      button.removeAttribute("data-copied");
+      button.removeAttribute("data-failed");
+      if (tip) tip.textContent = "";
+    }, 1800));
+  };
+  const performCopy = async (button, target) => {
+    const text = target.matches("input, textarea") ? target.value.trim() : target.innerText.trim();
+    if (!text || text === "-") {
+      reportCopy(button, false);
+      return;
+    }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else if (!legacyCopy(text)) {
+        throw new Error("Copy failed");
+      }
+      reportCopy(button, true);
+    } catch {
+      if (legacyCopy(text)) reportCopy(button, true);
+      else reportCopy(button, false);
+    }
+  };
+  if ("CommandEvent" in window) {
+    document.addEventListener("command", (event) => {
+      if (event.command === "--copy" && event.source && event.target) {
+        performCopy(event.source, event.target);
+      }
+    }, true);
+  } else {
+    document.addEventListener("click", (event) => {
+      if (event.defaultPrevented) return;
+      const btn = event.target.closest('button[command="--copy"]');
+      if (!btn) return;
+      const target = document.getElementById(btn.getAttribute("commandfor") || "");
+      if (target) performCopy(btn, target);
+    });
+  }
+
+  const appendLinkified = (parent, text) => {
+    const str = String(text || "");
+    const re = /(https?:\/\/[^\s<>"']+)/g;
+    let last = 0;
+    let m;
+    while ((m = re.exec(str)) !== null) {
+      if (m.index > last) parent.append(document.createTextNode(str.slice(last, m.index)));
+      let u = m[0];
+      let trail = "";
+      while (/[.,!?;:)\]]$/.test(u)) {
+        trail = u.slice(-1) + trail;
+        u = u.slice(0, -1);
+      }
+      try {
+        const parsed = new URL(u);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          const a = el("a", "", u);
+          a.href = parsed.href;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          parent.append(a);
+        } else {
+          parent.append(document.createTextNode(u));
+        }
+      } catch {
+        parent.append(document.createTextNode(u));
+      }
+      if (trail) parent.append(document.createTextNode(trail));
+      last = m.index + m[0].length;
+    }
+    if (last < str.length) parent.append(document.createTextNode(str.slice(last)));
+  };
+
+  const switchTab = (tab) => {
+    activeTab = tab;
+    document.querySelectorAll(".seg-btn").forEach((b) => {
+      b.setAttribute("aria-selected", b.dataset.tab === tab ? "true" : "false");
+    });
+    document.querySelectorAll(".pane").forEach((p) => {
+      p.hidden = p.id !== `tab-${tab}`;
+    });
+    if (tab === "messages") {
+      loadMessages(false);
+      syncCrashDrawer(true);
+      if (!msgPollTimer) {
+        msgPollTimer = setInterval(() => {
+          if (activeTab === "messages") loadMessages(false, true);
+        }, 10000);
+      }
+    } else if (msgPollTimer) {
+      clearInterval(msgPollTimer);
+      msgPollTimer = null;
+    }
+  };
+
+  document.querySelectorAll(".seg-btn").forEach((b) => {
+    b.addEventListener("click", () => switchTab(b.dataset.tab));
+  });
+
+  const themeBtn = document.getElementById("theme-toggle");
+  let isLight = false;
+  try { isLight = localStorage.getItem("yigitz_gui_theme") === "light"; } catch {}
+  const applyTheme = () => {
+    if (isLight) {
+      document.documentElement.setAttribute("data-theme", "light");
+      themeBtn.textContent = "Light";
+    } else {
+      document.documentElement.removeAttribute("data-theme");
+      themeBtn.textContent = "Dark";
+    }
+  };
+  applyTheme();
+  themeBtn.addEventListener("click", () => {
+    isLight = !isLight;
+    try { localStorage.setItem("yigitz_gui_theme", isLight ? "light" : "dark"); } catch {}
+    applyTheme();
+  });
+
+  const splitter = document.getElementById("splitter");
+  const logDock = document.getElementById("log-dock");
+  let dragging = false;
+  splitter.addEventListener("mousedown", () => { dragging = true; });
+  window.addEventListener("mouseup", () => { dragging = false; });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    const h = Math.max(110, Math.min(window.innerHeight * 0.65, window.innerHeight - e.clientY));
+    logDock.style.height = `${Math.round(h)}px`;
+  });
+
+  const pinPower = document.getElementById("pin-power");
+  const pinHome = document.getElementById("pin-home");
+  const dfuTitle = document.getElementById("dfu-step-title");
+  const dfuDesc = document.getElementById("dfu-step-desc");
+  const dfuCount = document.getElementById("dfu-countdown");
+  const dfuBar = document.getElementById("dfu-bar");
+  const dfuSyncState = document.getElementById("dfu-sync-state");
+  const dfuStartBtn = document.getElementById("dfu-start-btn");
+  const dfuResetBtn = document.getElementById("dfu-reset-btn");
+
+  const setDfuPins = (powerOn, homeOn) => {
+    pinPower.classList.toggle("active", powerOn);
+    pinHome.classList.toggle("active", homeOn);
+  };
+
+  const stopManualDfu = () => {
+    if (manualDfuTimer) {
+      clearInterval(manualDfuTimer);
+      manualDfuTimer = null;
+    }
+    setDfuPins(false, false);
+    dfuStartBtn.disabled = false;
+    dfuResetBtn.disabled = true;
+  };
+
+  const resetDfuUI = () => {
+    stopManualDfu();
+    scriptWaitingDfu = false;
+    scriptInDfuCountdown = false;
+    dfuSyncState.textContent = runningCmd ? `Attached: yigitzra1n ${runningCmd}` : "Manual mode";
+    dfuTitle.textContent = "Enter DFU Mode";
+    dfuDesc.textContent = "Use a USB-A to Lightning cable. Hold POWER + HOME for 4 seconds, then release POWER and keep holding HOME for 10 seconds.";
+    dfuCount.textContent = "--";
+    dfuBar.style.width = "0%";
+    dfuStartBtn.textContent = "Start";
+  };
+
+  const parseScriptLineForDfu = (line) => {
+    const s = String(line || "").trim();
+    if (!s) return;
+
+    if (s.includes("Waiting for DFU") || s.includes("press [Enter] for Guided DFU")) {
+      stopManualDfu();
+      scriptWaitingDfu = true;
+      scriptInDfuCountdown = false;
+      dfuSyncState.textContent = `Script waiting (${runningCmd || "dfu"})`;
+      dfuTitle.textContent = "Ready for Guided DFU";
+      dfuDesc.textContent = "Put iPhone 6s into DFU manually, or click Start to begin the script's 4s + 10s countdown.";
+      dfuCount.textContent = "GO";
+      dfuBar.style.width = "0%";
+      dfuStartBtn.textContent = "Start Guided DFU";
+      dfuStartBtn.disabled = false;
+      dfuResetBtn.disabled = true;
+      setDfuPins(false, false);
+      if (activeTab !== "dfu" && activeTab !== "messages") switchTab("dfu");
+      return;
+    }
+
+    if (s.includes("Get ready! Countdown starts in")) {
+      scriptWaitingDfu = false;
+      scriptInDfuCountdown = true;
+      dfuSyncState.textContent = `Synced with yigitzra1n ${runningCmd}`;
+      dfuTitle.textContent = "Get Ready";
+      dfuDesc.textContent = "Place fingers on POWER (right side) and HOME (bottom center).";
+      dfuStartBtn.disabled = true;
+      setDfuPins(false, false);
+      return;
+    }
+
+    const readyM = s.match(/^([1-3])\.\.\.$/);
+    if (scriptInDfuCountdown && readyM) {
+      dfuCount.textContent = `${readyM[1]}s`;
+      dfuBar.style.width = `${Math.round(((4 - Number(readyM[1])) / 17) * 100)}%`;
+      return;
+    }
+
+    if (s.includes("STEP 1: Hold POWER + HOME")) {
+      scriptInDfuCountdown = true;
+      dfuTitle.textContent = "Hold POWER + HOME (4s)";
+      dfuDesc.textContent = "Keep holding both POWER and HOME together.";
+      dfuCount.textContent = "4s";
+      setDfuPins(true, true);
+      return;
+    }
+
+    const s1 = s.match(/\((\d+)\/4 sec\s*—\s*(\d+)s left\)/);
+    if (s1) {
+      const done = Number(s1[1]);
+      const left = Number(s1[2]);
+      dfuCount.textContent = `${left}s`;
+      dfuBar.style.width = `${Math.round(((3 + done) / 17) * 100)}%`;
+      setDfuPins(left > 0, true);
+      if (left === 0) {
+        dfuTitle.textContent = "Release POWER Now";
+        dfuDesc.textContent = "Release POWER and keep holding HOME.";
+      }
+      return;
+    }
+
+    if (s.includes("STEP 2: Release POWER")) {
+      scriptInDfuCountdown = true;
+      dfuTitle.textContent = "Keep Holding HOME (10s)";
+      dfuDesc.textContent = "Release POWER immediately. Keep holding only HOME.";
+      dfuCount.textContent = "10s";
+      setDfuPins(false, true);
+      return;
+    }
+
+    const s2 = s.match(/\((\d+)\/10 sec\s*—\s*(\d+)s left\)/);
+    if (s2) {
+      const done = Number(s2[1]);
+      const left = Number(s2[2]);
+      dfuCount.textContent = `${left}s`;
+      dfuBar.style.width = `${Math.round(((7 + done) / 17) * 100)}%`;
+      setDfuPins(false, true);
+      return;
+    }
+
+    if (s.includes("DFU mode detected") || s.includes("DFU mode auto-detected") || s.includes("Device is already in DFU")) {
+      scriptWaitingDfu = false;
+      scriptInDfuCountdown = false;
+      stopManualDfu();
+      dfuSyncState.textContent = runningCmd ? `Running: yigitzra1n ${runningCmd}` : "DFU Ready";
+      dfuTitle.textContent = "DFU Mode Detected";
+      dfuDesc.textContent = "Release all buttons. Watch the Debug Log below for progress.";
+      dfuCount.textContent = "OK";
+      dfuBar.style.width = "100%";
+      setDfuPins(false, false);
+    }
+  };
+
+  dfuStartBtn.addEventListener("click", async () => {
+    if (runningCmd && scriptWaitingDfu) {
+      dfuStartBtn.disabled = true;
+      scriptWaitingDfu = false;
+      scriptInDfuCountdown = true;
+      await api("/api/stdin", { method: "POST", body: JSON.stringify({ text: "\n" }) });
+      return;
+    }
+
+    stopManualDfu();
+    dfuStartBtn.disabled = true;
+    dfuResetBtn.disabled = false;
+    dfuSyncState.textContent = "Manual timer";
+    const t0 = performance.now();
+    const tick = () => {
+      const sec = (performance.now() - t0) / 1000;
+      dfuBar.style.width = `${Math.min(100, (sec / 17) * 100)}%`;
+      if (sec < 3) {
+        setDfuPins(false, false);
+        dfuTitle.textContent = "Get Ready";
+        dfuDesc.textContent = "Place fingers on POWER (right side) and HOME (bottom center).";
+        dfuCount.textContent = `${Math.ceil(3 - sec)}s`;
+      } else if (sec < 7) {
+        setDfuPins(true, true);
+        dfuTitle.textContent = "Hold POWER + HOME (4s)";
+        dfuDesc.textContent = "Keep holding both buttons together.";
+        dfuCount.textContent = `${Math.ceil(7 - sec)}s`;
+      } else if (sec < 17) {
+        setDfuPins(false, true);
+        dfuTitle.textContent = "Keep Holding HOME (10s)";
+        dfuDesc.textContent = "Release POWER immediately and keep holding HOME.";
+        dfuCount.textContent = `${Math.ceil(17 - sec)}s`;
+      } else {
+        stopManualDfu();
+        dfuTitle.textContent = "Release HOME";
+        dfuDesc.textContent = "If the screen stayed black, DFU mode should appear shortly.";
+        dfuCount.textContent = "0s";
+        refreshDevice();
+      }
+    };
+    tick();
+    manualDfuTimer = setInterval(tick, 100);
+  });
+
+  dfuResetBtn.addEventListener("click", resetDfuUI);
+
+  const consoleOut = document.getElementById("console-out");
+  const scrollConsoleToBottom = () => {
+    lastAutoScrollAt = performance.now();
+    consoleOut.scrollTop = consoleOut.scrollHeight;
+    lastConsoleScrollTop = consoleOut.scrollTop;
+  };
+  consoleOut.addEventListener("scroll", () => {
+    const st = consoleOut.scrollTop;
+    const gap = consoleOut.scrollHeight - st - consoleOut.clientHeight;
+    if (gap <= 24) {
+      consoleFollow = true;
+    } else if (st < lastConsoleScrollTop - 2 || (performance.now() - lastAutoScrollAt > 120)) {
+      consoleFollow = false;
+    }
+    lastConsoleScrollTop = st;
+  }, { passive: true });
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => {
+      if (consoleFollow) scrollConsoleToBottom();
+    }).observe(consoleOut);
+  }
+
+  const getAllConsoleText = () => {
+    if (liveLine === null) return logLines.join("\n");
+    return logLines.length ? `${logLines.join("\n")}\n${liveLine}` : liveLine;
+  };
+
+  const renderConsole = () => {
+    consoleOut.textContent = getAllConsoleText();
+    if (consoleFollow) {
+      scrollConsoleToBottom();
+      if (!consoleScrollRaf) {
+        consoleScrollRaf = requestAnimationFrame(() => {
+          consoleScrollRaf = 0;
+          if (consoleFollow) scrollConsoleToBottom();
+        });
+      }
+    }
+  };
+
+  const syncRunUI = () => {
+    document.getElementById("con-stop-btn").disabled = !runningCmd;
+    document.querySelectorAll("[data-run]").forEach((b) => {
+      b.disabled = Boolean(runningCmd);
+    });
+  };
+
+  const startRun = async (command, args = []) => {
+    if (runningCmd) return;
+    const prevLines = logLines;
+    const prevLive = liveLine;
+    logLines = [`$ yigitzra1n ${command} ${args.join(" ")}`.trim()];
+    liveLine = null;
+    consoleFollow = true;
+    renderConsole();
+    const r = await api("/api/run", {
+      method: "POST",
+      body: JSON.stringify({ command, args }),
+    });
+    if (!r.ok) {
+      logLines = prevLines;
+      liveLine = prevLive;
+      renderConsole();
+      alert(r.data.error || "Could not start command");
+      return;
+    }
+    runningCmd = command;
+    document.getElementById("con-status").textContent = `Running: yigitzra1n ${command}`;
+    syncRunUI();
+  };
+
+  document.querySelectorAll("[data-run]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cmd = btn.dataset.run;
+      const args = [];
+      if (cmd === "boot") {
+        if (document.getElementById("opt-verbose").checked) args.push("--verbose");
+        if (document.getElementById("opt-ssv").checked) args.push("--sealed-ssv");
+      } else if (cmd === "patch") {
+        if (document.getElementById("opt-rebuild").checked) args.push("--rebuild");
+        if (document.getElementById("opt-restore").checked) args.push("--restore");
+      }
+      startRun(cmd, args);
+    });
+  });
+
+  document.getElementById("btn-uninstall").addEventListener("click", () => {
+    if (confirm("Boot Maintenance SSH RamDisk and reset APFS container? This erases all device data so stock iOS 15.8.8 restores cleanly.")) {
+      startRun("uninstall", []);
+    }
+  });
+  document.getElementById("btn-panic-send").addEventListener("click", () => startRun("panic-send", ["--yes"]));
+  document.getElementById("btn-pick-ipa").addEventListener("click", async () => {
+    const r = await api("/api/pick_file", { method: "POST", body: JSON.stringify({ ext: "ipa" }) });
+    if (r.ok && r.data.path) document.getElementById("ipa-path").value = r.data.path;
+  });
+  document.getElementById("btn-sideload-go").addEventListener("click", () => {
+    const p = document.getElementById("ipa-path").value.trim();
+    if (!p) { alert("Select or enter an .ipa file path first."); return; }
+    startRun("sideload", [p]);
+  });
+  document.getElementById("btn-sideload-list").addEventListener("click", () => startRun("sideload", ["--list"]));
+  document.getElementById("btn-pick-block").addEventListener("click", async () => {
+    const r = await api("/api/pick_file", { method: "POST", body: JSON.stringify({ ext: "bin" }) });
+    if (r.ok && r.data.path) document.getElementById("block-path").value = r.data.path;
+  });
+  document.getElementById("btn-import-block").addEventListener("click", () => {
+    const p = document.getElementById("block-path").value.trim();
+    if (!p) { alert("Select or enter a boot block .bin path first."); return; }
+    startRun("import-block", [p]);
+  });
+  document.getElementById("btn-folder").addEventListener("click", () => api("/api/open_folder", { method: "POST", body: "{}" }));
+
+  document.getElementById("con-clear-btn").addEventListener("click", () => {
+    logLines = [];
+    liveLine = null;
+    consoleFollow = true;
+    renderConsole();
+  });
+  document.getElementById("con-copy-btn").addEventListener("click", async (e) => {
+    try {
+      await navigator.clipboard.writeText(getAllConsoleText());
+      const b = e.currentTarget;
+      b.textContent = "Copied";
+      setTimeout(() => { b.textContent = "Copy"; }, 1200);
+    } catch {}
+  });
+  document.getElementById("con-stop-btn").addEventListener("click", () => api("/api/stop", { method: "POST", body: "{}" }));
+  document.getElementById("stdin-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const inp = document.getElementById("stdin-input");
+    await api("/api/stdin", { method: "POST", body: JSON.stringify({ text: inp.value + "\n" }) });
+    inp.value = "";
+  });
+  document.getElementById("stdin-enter-btn").addEventListener("click", () => {
+    api("/api/stdin", { method: "POST", body: JSON.stringify({ text: "\n" }) });
+  });
+
+  const refreshStatus = async () => {
+    const r = await api("/api/status");
+    if (!r.ok) return;
+    wsStatus = r.data;
+    document.getElementById("app-ver").textContent = `v${wsStatus.version || "3.0"}`;
+    document.getElementById("app-plat").textContent = `${wsStatus.platform} ${wsStatus.arch}`;
+
+    const fIpsw = document.getElementById("fact-ipsw");
+    fIpsw.textContent = wsStatus.ipsw_ready ? `Ready (${wsStatus.ipsw_count}/3)` : `${wsStatus.ipsw_count}/3`;
+    fIpsw.className = wsStatus.ipsw_ready ? "ok" : "warn";
+
+    const fPrep = document.getElementById("fact-prep");
+    fPrep.textContent = wsStatus.prepare_ready ? "Built" : "Not built";
+    fPrep.className = wsStatus.prepare_ready ? "ok" : "warn";
+
+    const fBlk = document.getElementById("fact-block");
+    fBlk.textContent = wsStatus.has_boot_block ? `Saved (${wsStatus.boot_blocks.length})` : "None";
+    fBlk.className = wsStatus.has_boot_block ? "ok" : "";
+
+    document.getElementById("fact-stage").textContent = wsStatus.install_state || "Idle";
+    const cidEl = document.getElementById("fact-client-id");
+    if (cidEl) cidEl.textContent = wsStatus.client_id || "-";
+
+    if (wsStatus.running_cmd && !runningCmd) {
+      runningCmd = wsStatus.running_cmd;
+      document.getElementById("con-status").textContent = `Running: yigitzra1n ${runningCmd}`;
+      syncRunUI();
+    }
+    updateMsgHeader();
+  };
+
+  const refreshDevice = async () => {
+    const r = await api("/api/device");
+    if (!r.ok) return;
+    devStatus = r.data;
+    const mode = devStatus.mode || "No device";
+    const low = mode.toLowerCase();
+    const state = !devStatus.connected ? "disconnected" : (low.includes("dfu") ? "dfu" : (low.includes("recovery") ? "recovery" : "normal"));
+    const pill = document.getElementById("dev-status");
+    pill.dataset.state = state;
+
+    const parts = [devStatus.connected ? (devStatus.pwnd ? `${mode} (pwned)` : mode) : "No device"];
+    if (devStatus.board) parts.push(devStatus.board);
+    else if (devStatus.cpid) parts.push(devStatus.cpid);
+    if (devStatus.ios_version) parts.push(`iOS ${devStatus.ios_version}`);
+    pill.textContent = parts.join(" · ");
+
+    const fDev = document.getElementById("fact-device");
+    fDev.textContent = devStatus.connected ? parts.join(" · ") : "Not connected";
+    fDev.className = state === "dfu" ? "ok" : "";
+
+    document.getElementById("dfu-live-mode").textContent = pill.textContent;
+    if (state === "dfu" && manualDfuTimer) {
+      stopManualDfu();
+      dfuTitle.textContent = "DFU Mode Detected";
+      dfuDesc.textContent = "Release all buttons.";
+      dfuCount.textContent = "OK";
+      dfuBar.style.width = "100%";
+    }
+    syncCrashDrawer(false);
+  };
+
+  document.getElementById("btn-refresh").addEventListener("click", () => {
+    refreshStatus();
+    refreshDevice();
+  });
+
+  const updateMsgHeader = () => {
+    const cid = (wsStatus && wsStatus.client_id) || "-";
+    const idVal = document.getElementById("msg-id-value");
+    if (idVal) idVal.textContent = cid;
+    const fCid = document.getElementById("fact-client-id");
+    if (fCid) fCid.textContent = cid;
+    const inp = document.getElementById("msg-name-input");
+    if (document.activeElement !== inp && wsStatus && wsStatus.sender_name !== undefined) {
+      inp.value = wsStatus.sender_name;
+    }
+  };
+
+  const fmtSize = (bytes) => {
+    const n = Number(bytes || 0);
+    if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${n} B`;
+  };
+
+  const crashDrawer = document.getElementById("crash-drawer");
+  const crashListEl = document.getElementById("crash-list");
+  const crashStatusEl = document.getElementById("crash-status");
+  const crashSourceEl = document.getElementById("crash-source-label");
+
+  const renderCrashList = () => {
+    crashListEl.replaceChildren();
+    const q = crashSearch.trim().toLowerCase();
+    const filtered = crashLogs.filter((item) => {
+      if (crashFilter === "panic" && item.category !== "panic") return false;
+      if (crashFilter === "crash" && item.category !== "crash") return false;
+      if (q && !item.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    if (!filtered.length) {
+      crashListEl.append(el("div", "crash-status muted", crashLogs.length ? "No matching logs." : "No analytics/crash logs found on device."));
+      return;
+    }
+    for (const item of filtered) {
+      const row = el("div", "crash-item");
+      const info = el("div", "crash-item-info");
+      const nm = el("div", "crash-item-name mono", item.name);
+      nm.title = item.name;
+      const meta = el("div", "crash-item-meta mono");
+      const tag = el("span", `crash-tag ${item.category === "panic" ? "crash-tag-panic" : ""}`, item.category);
+      const dtStr = item.mtime ? shortDtFmt.format(new Date(item.mtime * 1000)) : "-";
+      meta.append(tag, document.createTextNode(`${fmtSize(item.size)} · ${dtStr}`));
+      info.append(nm, meta);
+
+      const sendBtn = el("button", "btn btn-xs", sentCrashPaths.has(item.path) ? "Sent" : "Send");
+      sendBtn.type = "button";
+      if (!sentCrashPaths.has(item.path)) sendBtn.classList.add("btn-accent");
+      sendBtn.addEventListener("click", async () => {
+        sendBtn.disabled = true;
+        sendBtn.textContent = "...";
+        const r = await api("/api/send_crash_log", {
+          method: "POST",
+          body: JSON.stringify({
+            path: item.path,
+            source: item.source,
+            sender_name: document.getElementById("msg-name-input").value.trim(),
+          }),
+        });
+        sendBtn.disabled = false;
+        if (r.ok && r.data.ok) {
+          sentCrashPaths.add(item.path);
+          sendBtn.textContent = "Sent";
+          sendBtn.classList.remove("btn-accent");
+          crashStatusEl.textContent = `Sent ${item.name} to Yigit.`;
+          await loadMessages(false);
+        } else {
+          sendBtn.textContent = "Send";
+          crashStatusEl.textContent = r.data.error || `Failed to send ${item.name}`;
+        }
+      });
+      row.append(info, sendBtn);
+      crashListEl.append(row);
+    }
+  };
+
+  const loadCrashLogs = async (force = false) => {
+    if (crashLoading) return;
+    if (!force && crashLoadedForConn) return;
+    crashLoading = true;
+    crashStatusEl.textContent = "Reading crash logs from iPhone...";
+    const r = await api("/api/crash_logs");
+    crashLoading = false;
+    if (!r.ok || !r.data.ok) {
+      crashLogs = [];
+      crashLoadedForConn = true;
+      crashSourceEl.textContent = "Unavailable";
+      crashStatusEl.textContent = (r.data && r.data.error) || "Could not read device logs.";
+      crashListEl.replaceChildren();
+      return;
+    }
+    crashLogs = Array.isArray(r.data.logs) ? r.data.logs : [];
+    crashLoadedForConn = true;
+    crashSourceEl.textContent = r.data.source === "ssh" ? "USB SSH" : "USB AFC";
+    crashStatusEl.textContent = `${crashLogs.length} report(s) on device — click Send to attach to chat.`;
+    renderCrashList();
+  };
+
+  const syncCrashDrawer = (fromTabOpen) => {
+    const normalConnected = Boolean(devStatus && devStatus.connected && devStatus.mode === "Normal");
+    crashDrawer.hidden = !normalConnected;
+    if (!normalConnected) {
+      crashLoadedForConn = false;
+      crashLogs = [];
+      sentCrashPaths.clear();
+      return;
+    }
+    if (activeTab === "messages" && (fromTabOpen || !crashLoadedForConn)) {
+      loadCrashLogs(false);
+    }
+  };
+
+  document.getElementById("crash-refresh-btn").addEventListener("click", () => loadCrashLogs(true));
+  document.getElementById("crash-search").addEventListener("input", (e) => {
+    crashSearch = e.target.value || "";
+    renderCrashList();
+  });
+  document.querySelectorAll(".crash-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      crashFilter = btn.dataset.crashFilter || "all";
+      document.querySelectorAll(".crash-tab").forEach((b) => b.classList.toggle("active", b === btn));
+      renderCrashList();
+    });
+  });
+
+  const renderChat = () => {
+    const feed = document.getElementById("msg-stream");
+    feed.replaceChildren();
+    if (!chatItems.length) {
+      const empty = el("div", "chat-empty");
+      empty.append(
+        el("strong", "", "No messages yet"),
+        el("span", "muted", "Send a bug report, feedback, or question directly to Yigit. Replies appear here in order.")
+      );
+      feed.append(empty);
+      return;
+    }
+    let lastDay = "";
+    for (const it of chatItems) {
+      const ts = Number(it.ts || 0);
+      const dayS = ts ? dayFmt.format(new Date(ts * 1000)) : "";
+      if (dayS && dayS !== lastDay) {
+        lastDay = dayS;
+        feed.append(el("div", "chat-day", dayS));
+      }
+      const isDev = it.sender === "dev";
+      const row = el("div", `chat-row ${isDev ? "from-dev" : "from-user"}`);
+      const stack = el("div", "chat-stack");
+      if (isDev) {
+        stack.append(el("span", "chat-sender", "Yigit"));
+      }
+      const bubble = el("div", "chat-bubble");
+      const body = el("div", "chat-entry-body");
+      appendLinkified(body, it.text);
+      bubble.append(body);
+      if (it.attachment && it.attachment.name) {
+        const pill = el("div", "chat-attach-pill mono");
+        const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        icon.setAttribute("viewBox", "0 0 16 16");
+        icon.setAttribute("width", "12");
+        icon.setAttribute("height", "12");
+        icon.setAttribute("fill", "none");
+        icon.setAttribute("stroke", "currentColor");
+        icon.setAttribute("stroke-width", "1.4");
+        icon.setAttribute("aria-hidden", "true");
+        const pth = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        pth.setAttribute("d", "M4 2.25h5.25L12.5 5.5v8.25a.75.75 0 0 1-.75.75H4a.75.75 0 0 1-.75-.75V3A.75.75 0 0 1 4 2.25Z");
+        icon.append(pth);
+        pill.append(icon, el("span", "chat-attach-name", `${it.attachment.name} (${fmtSize(it.attachment.size)})`));
+        bubble.append(pill);
+      }
+      stack.append(bubble);
+      if (ts) {
+        stack.append(el("span", "chat-time mono", timeFmt.format(new Date(ts * 1000))));
+      }
+      row.append(stack);
+      feed.append(row);
+    }
+    feed.scrollTop = feed.scrollHeight;
+  };
+
+  const loadMessages = async (peekOnly = false, silent = false) => {
+    const errEl = document.getElementById("msg-error");
+    const r = await api("/api/messages", { method: "POST", body: JSON.stringify({ peek: peekOnly }) });
+    if (!r.ok || !r.data.ok) {
+      if (!peekOnly && !silent) {
+        errEl.textContent = r.data.error || "Could not load messages";
+        errEl.hidden = false;
+      }
+      return;
+    }
+    errEl.hidden = true;
+    if (wsStatus) {
+      if (r.data.client_id) wsStatus.client_id = r.data.client_id;
+      if (r.data.sender_name !== undefined) wsStatus.sender_name = r.data.sender_name;
+      updateMsgHeader();
+    }
+    const badge = document.getElementById("msg-unread-badge");
+    const unread = Number(r.data.unread_count || 0);
+    if (peekOnly && unread > 0) {
+      badge.textContent = String(unread);
+      badge.hidden = false;
+    } else if (!peekOnly) {
+      badge.hidden = true;
+    }
+    if (!peekOnly) {
+      const nextItems = Array.isArray(r.data.items) ? r.data.items : [];
+      const sig = nextItems.map((x) => `${x.uid || ""}:${x.ts || 0}:${(x.text || "").length}:${x.attachment ? x.attachment.id : ""}`).join("|");
+      if (!silent || sig !== lastChatSig) {
+        lastChatSig = sig;
+        chatItems = nextItems;
+        renderChat();
+      }
+    }
+  };
+
+  const msgInput = document.getElementById("msg-input");
+  const msgForm = document.getElementById("msg-form");
+  const msgSendBtn = document.getElementById("msg-send-btn");
+  msgInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      if (event.isComposing || event.keyCode === 229) return;
+      msgForm.requestSubmit();
+    }
+  });
+  msgForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const txt = msgInput.value.trim();
+    if (txt.length < 2) return;
+    msgSendBtn.disabled = true;
+    const r = await api("/api/message", {
+      method: "POST",
+      body: JSON.stringify({
+        message: txt,
+        sender_name: document.getElementById("msg-name-input").value.trim(),
+      }),
+    });
+    msgSendBtn.disabled = false;
+    if (r.ok) {
+      msgInput.value = "";
+      await loadMessages(false);
+    } else {
+      const errEl = document.getElementById("msg-error");
+      errEl.textContent = r.data.error || `Send failed (HTTP ${r.status})`;
+      errEl.hidden = false;
+    }
+    msgInput.focus();
+  });
+  document.getElementById("msg-save-name").addEventListener("click", async (e) => {
+    const nm = document.getElementById("msg-name-input").value.trim();
+    const r = await api("/api/sender_name", { method: "POST", body: JSON.stringify({ name: nm }) });
+    if (r.ok && wsStatus) {
+      wsStatus.sender_name = r.data.sender_name || "";
+      const b = e.currentTarget;
+      b.textContent = "Saved";
+      setTimeout(() => { b.textContent = "Save Name"; }, 1000);
+      renderChat();
+    }
+  });
+  document.getElementById("msg-refresh-btn").addEventListener("click", () => loadMessages(false));
+
+  const askDlg = document.getElementById("askpass-dialog");
+  const askInput = document.getElementById("askpass-input");
+  document.getElementById("askpass-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const pw = askInput.value;
+    askInput.value = "";
+    askDlg.close();
+    await api("/api/askpass_submit", { method: "POST", body: JSON.stringify({ password: pw }) });
+  });
+  document.getElementById("askpass-cancel").addEventListener("click", async () => {
+    askInput.value = "";
+    askDlg.close();
+    await api("/api/askpass_submit", { method: "POST", body: JSON.stringify({ cancelled: true }) });
+  });
+
+  const connectStream = () => {
+    const es = new EventSource(`/api/stream?token=${encodeURIComponent(TOKEN)}`);
+    es.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.type === "sync") {
+        if (Array.isArray(msg.lines)) {
+          activeRunId = msg.run_id || activeRunId;
+          logLines = msg.lines.slice(-1500);
+          liveLine = typeof msg.live === "string" ? msg.live : null;
+          renderConsole();
+        }
+      } else if (msg.type === "log") {
+        if (msg.partial) {
+          liveLine = msg.line;
+        } else if (msg.replace && logLines.length > 0) {
+          logLines[logLines.length - 1] = msg.line;
+        } else {
+          liveLine = null;
+          logLines.push(msg.line);
+          if (logLines.length > 1500) logLines = logLines.slice(-1000);
+        }
+        renderConsole();
+        parseScriptLineForDfu(msg.line);
+      } else if (msg.type === "started") {
+        if (msg.run_id && msg.run_id !== activeRunId) {
+          activeRunId = msg.run_id;
+          logLines = msg.banner ? [msg.banner] : [];
+          liveLine = null;
+          consoleFollow = true;
+          renderConsole();
+        }
+        runningCmd = msg.command;
+        document.getElementById("con-status").textContent = `Running: yigitzra1n ${runningCmd}`;
+        dfuSyncState.textContent = `Attached: yigitzra1n ${runningCmd}`;
+        syncRunUI();
+      } else if (msg.type === "finished") {
+        if (liveLine !== null && liveLine !== "") {
+          logLines.push(liveLine);
+        }
+        liveLine = null;
+        renderConsole();
+        runningCmd = "";
+        scriptWaitingDfu = false;
+        scriptInDfuCountdown = false;
+        document.getElementById("con-status").textContent = `Finished: ${msg.command} (exit ${msg.exit_code})`;
+        if (msg.command === "patch" && Number(msg.exit_code) === 0) {
+          const allText = getAllConsoleText();
+          const noChanges = /Updated 0 patch\(es\)/i.test(allText) || /already up to date/i.test(allText);
+          if (!noChanges) {
+            document.getElementById("con-status").textContent = "Finished: patch — Reboot device (Power off -> DFU -> Boot) to apply";
+            const rebootDlg = document.getElementById("reboot-dialog");
+            if (rebootDlg && typeof rebootDlg.showModal === "function" && !rebootDlg.open) {
+              rebootDlg.returnValue = "";
+              rebootDlg.showModal();
+            }
+          }
+        }
+        dfuSyncState.textContent = "Manual mode";
+        dfuStartBtn.disabled = false;
+        dfuStartBtn.textContent = "Start";
+        syncRunUI();
+        refreshStatus();
+        refreshDevice();
+      } else if (msg.type === "askpass") {
+        document.getElementById("askpass-prompt").textContent = msg.prompt || "Administrator password required:";
+        askInput.value = "";
+        if (!askDlg.open) askDlg.showModal();
+        askInput.focus();
+      } else if (msg.type === "updated") {
+        document.getElementById("con-status").textContent = `Updated to v${msg.version || "latest"}`;
+        if (!runningCmd) {
+          setTimeout(() => { window.location.reload(); }, 900);
+        }
+      }
+    };
+    es.onerror = () => {
+      es.close();
+      setTimeout(connectStream, 1500);
+    };
+  };
+
+  refreshStatus();
+  refreshDevice();
+  loadMessages(true);
+  connectStream();
+  setInterval(refreshDevice, 2000);
+  setInterval(refreshStatus, 8000);
+  setInterval(() => {
+    if (activeTab !== "messages") loadMessages(true);
+  }, 30000);
+})();
